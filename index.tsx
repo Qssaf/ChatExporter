@@ -320,31 +320,75 @@ async function fetchBatch(channelId: string, query: Record<string, any>, signal?
     });
 }
 
-async function fetchForumThreads(channelId: string, includeArchived: boolean, signal: AbortSignal): Promise<Channel[]> {
+async function fetchForumThreads(channel: Channel, includeArchived: boolean, signal: AbortSignal): Promise<Channel[]> {
     const threads: Channel[] = [];
     const threadIdSet = new Set<string>();
 
-    const addThreads = (list: Channel[]) => {
+    const addThreads = (list: any[]) => {
         for (const t of list) {
-            if (!threadIdSet.has(t.id)) {
+            if (t && t.id && !threadIdSet.has(t.id)) {
                 threadIdSet.add(t.id);
                 threads.push(t);
             }
         }
     };
 
-    const activePromise = (async () => {
+    // 1. Check local client cache in ChannelStore
+    try {
+        const cached = (ChannelStore as any).getMutableGuildChannelsForGuild?.(channel.guild_id) ||
+                       (ChannelStore as any).getChannels?.() || {};
+        for (const ch of Object.values(cached) as any[]) {
+            if (ch && (ch.parent_id === channel.id || ch.parentId === channel.id)) {
+                addThreads([ch]);
+            }
+        }
+    } catch (e) {
+        console.warn("[ChatExporter] Error reading ChannelStore cache:", e);
+    }
+
+    // 2. Fetch active threads from guild endpoint
+    const guildActivePromise = (async () => {
+        if (!channel.guild_id) return;
         try {
-            const activeRes = await fetchBatch(channelId, {}, signal, `https://discord.com/api/v10/channels/${channelId}/threads/active`);
+            const activeRes = await fetchBatch(channel.id, {}, signal, `https://discord.com/api/v10/guilds/${channel.guild_id}/threads/active`);
             if (activeRes?.body?.threads) {
-                addThreads(activeRes.body.threads);
+                const forumThreads = activeRes.body.threads.filter((t: any) => t.parent_id === channel.id || t.parentId === channel.id);
+                addThreads(forumThreads);
             }
         } catch (e) {
-            console.warn("[ChatExporter] Error fetching active threads:", e);
+            console.warn("[ChatExporter] Error fetching guild active threads:", e);
         }
     })();
 
-    const archivedPromise = (async () => {
+    // 3. Fetch from forum threads search endpoint
+    const searchThreadsPromise = (async () => {
+        const fetchSearch = async (archived: boolean) => {
+            let offset = 0;
+            let hasMore = true;
+            while (hasMore) {
+                if (signal.aborted) throw { isCanceled: true };
+                try {
+                    const url = `https://discord.com/api/v10/channels/${channel.id}/threads/search?archived=${archived}&sort_by=last_message_time&sort_order=desc&limit=25&offset=${offset}`;
+                    const res = await fetchBatch(channel.id, {}, signal, url);
+                    const batch = res?.body?.threads ?? [];
+                    if (batch.length === 0) break;
+                    addThreads(batch);
+                    hasMore = Boolean(res?.body?.has_more && batch.length >= 25);
+                    offset += batch.length;
+                } catch (e) {
+                    break;
+                }
+            }
+        };
+
+        await fetchSearch(false);
+        if (includeArchived) {
+            await fetchSearch(true);
+        }
+    })();
+
+    // 4. Fetch archived public threads
+    const archivedPublicPromise = (async () => {
         if (!includeArchived) return;
         let beforeTimestamp: string | undefined = undefined;
         let hasMore = true;
@@ -356,8 +400,8 @@ async function fetchForumThreads(channelId: string, includeArchived: boolean, si
                 if (beforeTimestamp) query.before = beforeTimestamp;
 
                 const queryString = new URLSearchParams(query).toString();
-                const url = `https://discord.com/api/v10/channels/${channelId}/threads/archived/public?${queryString}`;
-                const archivedRes = await fetchBatch(channelId, query, signal, url);
+                const url = `https://discord.com/api/v10/channels/${channel.id}/threads/archived/public?${queryString}`;
+                const archivedRes = await fetchBatch(channel.id, query, signal, url);
 
                 const batch = archivedRes?.body?.threads ?? [];
                 if (batch.length === 0) break;
@@ -368,13 +412,43 @@ async function fetchForumThreads(channelId: string, includeArchived: boolean, si
                     beforeTimestamp = batch[batch.length - 1].thread_metadata?.archive_timestamp;
                 }
             } catch (e) {
-                console.warn("[ChatExporter] Error fetching archived threads:", e);
+                console.warn("[ChatExporter] Error fetching archived public threads:", e);
                 break;
             }
         }
     })();
 
-    await Promise.all([activePromise, archivedPromise]);
+    // 5. Fetch archived private threads
+    const archivedPrivatePromise = (async () => {
+        if (!includeArchived) return;
+        let beforeTimestamp: string | undefined = undefined;
+        let hasMore = true;
+
+        while (hasMore) {
+            if (signal.aborted) throw { isCanceled: true };
+            try {
+                const query: Record<string, any> = { limit: 100 };
+                if (beforeTimestamp) query.before = beforeTimestamp;
+
+                const queryString = new URLSearchParams(query).toString();
+                const url = `https://discord.com/api/v10/channels/${channel.id}/threads/archived/private?${queryString}`;
+                const archivedRes = await fetchBatch(channel.id, query, signal, url);
+
+                const batch = archivedRes?.body?.threads ?? [];
+                if (batch.length === 0) break;
+
+                addThreads(batch);
+                hasMore = Boolean(archivedRes?.body?.has_more && batch.length >= 100);
+                if (hasMore) {
+                    beforeTimestamp = batch[batch.length - 1].thread_metadata?.archive_timestamp;
+                }
+            } catch (e) {
+                break;
+            }
+        }
+    })();
+
+    await Promise.all([guildActivePromise, searchThreadsPromise, archivedPublicPromise, archivedPrivatePromise]);
     return threads;
 }
 
@@ -1183,7 +1257,7 @@ async function exportChannelStreaming(
     // Forum Multi-Thread Exporting
     if (isForum) {
         onProgress({ count: 0, rate: 0, percentage: 0, etaText: "Discovering forum posts..." });
-        const threads = await fetchForumThreads(channel.id, options.includeArchivedThreads !== false, abortSignal);
+        const threads = await fetchForumThreads(channel, options.includeArchivedThreads !== false, abortSignal);
 
         if (threads.length === 0) {
             throw new Error("No forum posts or threads found in this channel.");
