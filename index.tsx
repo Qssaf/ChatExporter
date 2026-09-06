@@ -249,8 +249,8 @@ function groupMessages(messages: any[]): MessageGroup[] {
         const shouldStartNewGroup =
             !currentGroup ||
             currentGroup.author.id !== authorId ||
-            msgTime.getTime() - currentGroup.firstTimestamp.getTime() > GROUPING_TIME_THRESHOLD_MS ||
-            msgTime.getDate() !== currentGroup.firstTimestamp.getDate();
+            Math.abs(msgTime.getTime() - currentGroup.firstTimestamp.getTime()) > GROUPING_TIME_THRESHOLD_MS ||
+            msgTime.toDateString() !== currentGroup.firstTimestamp.toDateString();
 
         if (shouldStartNewGroup) {
             currentGroup = {
@@ -266,7 +266,7 @@ function groupMessages(messages: any[]): MessageGroup[] {
             };
             groups.push(currentGroup);
         } else {
-            currentGroup.messages.push(msg);
+            currentGroup!.messages.push(msg);
         }
     }
 
@@ -274,7 +274,7 @@ function groupMessages(messages: any[]): MessageGroup[] {
 }
 
 async function fetchBatch(channelId: string, query: Record<string, any>, signal?: AbortSignal, customUrl?: string) {
-    const token = AuthenticationStore?.getToken?.();
+    const token = (AuthenticationStore as any)?.getToken?.();
     const queryString = new URLSearchParams(query).toString();
     const url = customUrl || `https://discord.com/api/v10/channels/${channelId}/messages?${queryString}`;
 
@@ -529,7 +529,10 @@ async function fetchMessagesFast(
                 onBatch?.(batchToAdd);
             }
 
-            if (reachedBoundary || !hasMore || !pendingFetch || allMessages.length >= maxCount) break;
+            if (reachedBoundary || allMessages.length >= maxCount || messages.length < 100) break;
+            if (!pendingFetch) {
+                pendingFetch = fetchBatch(channelId, buildQuery(nextBoundary, maxCount - allMessages.length), abortSignal);
+            }
 
             currentBoundary = nextBoundary;
 
@@ -1338,7 +1341,7 @@ async function exportChannelStreaming(
                     <tr>
                         <td><a href="posts/${thread.id}_${safeThreadName}.html">${sanitizeHtml(threadName)}</a></td>
                         <td>${messages.length.toLocaleString()}</td>
-                        <td>${new Date(thread.thread_metadata?.create_timestamp || thread.id).toLocaleDateString()}</td>
+                        <td>${new Date((thread as any).thread_metadata?.create_timestamp || (thread as any).threadMetadata?.createTimestamp || thread.id).toLocaleDateString()}</td>
                     </tr>`;
                 }
             };
@@ -1381,7 +1384,7 @@ a:hover { text-decoration: underline; }
                     <tbody>`;
 
             for (const thread of threads) {
-                indexRows += `<tr><td><a href="#post-${thread.id}">${sanitizeHtml(getChannelDisplayName(thread))}</a></td><td>${new Date(thread.thread_metadata?.create_timestamp || thread.id).toLocaleDateString()}</td></tr>`;
+                indexRows += `<tr><td><a href="#post-${thread.id}">${sanitizeHtml(getChannelDisplayName(thread))}</a></td><td>${new Date((thread as any).thread_metadata?.create_timestamp || (thread as any).threadMetadata?.createTimestamp || thread.id).toLocaleDateString()}</td></tr>`;
             }
             indexRows += `</tbody></table></div>`;
 
@@ -1412,7 +1415,7 @@ a:hover { text-decoration: underline; }
                         await writer.write(`
                         <div id="post-${thread.id}" class="chatlog__forum-post-header">
                             <h2 class="chatlog__forum-post-title">📌 ${sanitizeHtml(threadName)}</h2>
-                            <div class="chatlog__forum-post-meta">Post ID: ${thread.id} • ${new Date(thread.thread_metadata?.create_timestamp || thread.id).toLocaleDateString()}</div>
+                            <div class="chatlog__forum-post-meta">Post ID: ${thread.id} • ${new Date((thread as any).thread_metadata?.create_timestamp || (thread as any).threadMetadata?.createTimestamp || thread.id).toLocaleDateString()}</div>
                         </div>`);
                         const groups = groupMessages(messages);
                         const chunkHtml = groups.map(g => renderHtmlMessageGroup(g, isDark)).join("\n");
@@ -1433,20 +1436,20 @@ a:hover { text-decoration: underline; }
                             const postTitle = `"${threadName.replace(/"/g, '""')}"`;
                             const msgId = `"${msg.id || ""}"`;
                             const authorId = `"${msg.author?.id || ""}"`;
-                            const author = `"${(msg.author?.global_name || msg.author?.username || "").replace(/"/g, '""')}"`;
+                            const author = `"${((msg.author as any)?.global_name || msg.author?.username || "").replace(/"/g, '""')}"`;
                             const date = `"${new Date(msg.timestamp).toISOString()}"`;
                             const content = `"${(msg.content || "").replace(/"/g, '""')}"`;
                             const attachments = `"${(msg.attachments?.map((a: any) => a.url) || []).join(" ")}"`;
                             const reactions = `"${(msg.reactions?.map((r: any) => `${r.emoji.name}:${r.count}`) || []).join(" ")}"`;
-                            const stickers = `"${(msg.sticker_items?.map((s: any) => s.name) || []).join(" ")}"`;
-                            const replyTo = `"${msg.referenced_message?.id || ""}"`;
+                            const stickers = `"${((msg as any).sticker_items?.map((s: any) => s.name) || []).join(" ")}"`;
+                            const replyTo = `"${(msg as any).referenced_message?.id || ""}"`;
                             return [forumId, forumName, postId, postTitle, msgId, authorId, author, date, content, attachments, reactions, stickers, replyTo].join(",");
                         }).join("\n") + (messages.length > 0 ? "\n" : "");
                         await writer.write(csvRows);
                     } else if (options.format === "PlainText") {
                         await writer.write(`\n====================================================\nPOST [${writePointer + 1}/${threads.length}]: ${threadName} (${thread.id})\n====================================================\n\n`);
                         const textRows = messages.map(msg => {
-                            const author = msg.author?.global_name || msg.author?.username || "Unknown";
+                            const author = (msg.author as any)?.global_name || msg.author?.username || "Unknown";
                             const date = new Date(msg.timestamp).toISOString().replace("T", " ").substring(0, 19);
                             let text = `[${date}] ${author}: ${msg.content || ""}`;
                             if (msg.attachments?.length) {
@@ -1534,7 +1537,13 @@ a:hover { text-decoration: underline; }
 
     let omegaTimestamp: number | null = null;
     try {
-        const omegaRes = await fetchBatch(channel.id, { limit: 1, ...(beforeSnowflake ? { before: beforeSnowflake } : {}) }, abortSignal);
+        const omegaQuery: Record<string, any> = { limit: 1 };
+        if (!isReverse) {
+            if (beforeSnowflake) omegaQuery.before = beforeSnowflake;
+        } else {
+            omegaQuery.after = afterSnowflake ?? "0";
+        }
+        const omegaRes = await fetchBatch(channel.id, omegaQuery, abortSignal);
         if (omegaRes?.body?.[0]?.timestamp) {
             omegaTimestamp = new Date(omegaRes.body[0].timestamp).getTime();
         }
@@ -1590,11 +1599,14 @@ a:hover { text-decoration: underline; }
             }
 
             const batchToAdd: any[] = [];
+            let reachedBoundary = false;
             for (const msg of messages) {
                 if (!isReverse && beforeSnowflake && BigInt(msg.id) >= BigInt(beforeSnowflake)) {
+                    reachedBoundary = true;
                     break;
                 }
                 if (isReverse && afterSnowflake && BigInt(msg.id) <= BigInt(afterSnowflake)) {
+                    reachedBoundary = true;
                     break;
                 }
                 if (!options.includeBotMessages && msg.author?.bot) continue;
@@ -1619,11 +1631,13 @@ a:hover { text-decoration: underline; }
                 let fraction = 0;
                 if (maxCount !== Infinity && maxCount > 0) {
                     fraction = Math.min(1, totalMessagesExported / maxCount);
-                } else if (alphaTimestamp !== null && omegaTimestamp !== null && omegaTimestamp > alphaTimestamp) {
+                } else if (alphaTimestamp !== null && omegaTimestamp !== null) {
                     const currentMsgTimestamp = new Date(messages[messages.length - 1].timestamp).getTime();
                     const totalSpan = Math.abs(omegaTimestamp - alphaTimestamp);
                     const currentSpan = Math.abs(currentMsgTimestamp - alphaTimestamp);
-                    fraction = Math.min(1, Math.max(0, currentSpan / totalSpan));
+                    if (totalSpan > 0) {
+                        fraction = Math.min(1, Math.max(0, currentSpan / totalSpan));
+                    }
                 }
 
                 const percent = Math.round(fraction * 100);
@@ -1645,7 +1659,10 @@ a:hover { text-decoration: underline; }
                 lastProgressUpdate = now;
             }
 
-            if (!hasMore || !pendingFetch) break;
+            if (reachedBoundary || totalMessagesExported >= maxCount || messages.length < 100) break;
+            if (!pendingFetch) {
+                pendingFetch = fetchBatch(channel.id, buildQuery(nextBoundary, maxCount - totalMessagesExported), abortSignal);
+            }
 
             currentBoundary = nextBoundary;
 
@@ -1690,6 +1707,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
     const [afterDate, setAfterDate] = useState<string>("");
     const [beforeDate, setBeforeDate] = useState<string>("");
     const [maxMessages, setMaxMessages] = useState<string>("");
+    const [exportDirection, setExportDirection] = useState<"down-to-up" | "up-to-down">("down-to-up");
     const [includeBots, setIncludeBots] = useState<boolean>(true);
     const [includeArchived, setIncludeArchived] = useState<boolean>(true);
     const [hyperSpeed, setHyperSpeed] = useState<boolean>(true);
@@ -1744,6 +1762,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
                     maxMessages: maxMessages ? parseInt(maxMessages, 10) : undefined,
                     includeBotMessages: includeBots,
                     includeArchivedThreads: includeArchived,
+                    reverseOrder: exportDirection === "down-to-up",
                     respectRateLimits: !hyperSpeed,
                 },
                 writer,
@@ -1909,14 +1928,38 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
                     </div>
 
                     <div className="vc-ce-section">
-                        <div className="vc-ce-label">{isForum ? "Message Limit Per Post (Optional)" : "Message Limit (Optional)"}</div>
-                        <input
-                            className="vc-ce-input"
-                            type="number"
-                            placeholder="All messages (e.g. 500)"
-                            value={maxMessages}
-                            onChange={e => setMaxMessages(e.target.value)}
-                        />
+                        <div className="vc-ce-row">
+                            <div className="vc-ce-col">
+                                <div className="vc-ce-label" style={{ marginBottom: "4px" }}>
+                                    {isForum ? "Message Limit Per Post (Optional)" : "Message Limit (Optional)"}
+                                </div>
+                                <input
+                                    className="vc-ce-input"
+                                    type="number"
+                                    placeholder="All messages (e.g. 500)"
+                                    value={maxMessages}
+                                    onChange={e => setMaxMessages(e.target.value)}
+                                />
+                            </div>
+                            <div className="vc-ce-col">
+                                <div className="vc-ce-label" style={{ marginBottom: "4px" }}>
+                                    Export Direction
+                                </div>
+                                <select
+                                    className="vc-ce-select"
+                                    value={exportDirection}
+                                    onChange={e => setExportDirection(e.target.value as "down-to-up" | "up-to-down")}
+                                >
+                                    <option value="down-to-up">Down to Up (Most Recent First)</option>
+                                    <option value="up-to-down">Up to Down (Oldest First / From Start)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div style={{ fontSize: "12px", color: "var(--text-muted, #949ba4)", marginTop: "4px" }}>
+                            {exportDirection === "down-to-up"
+                                ? "Down to Up: Starts from the most recent messages and exports backwards toward the limit."
+                                : "Up to Down: Starts from the beginning of the channel and exports forwards."}
+                        </div>
                     </div>
 
                     <div className="vc-ce-section" style={{ marginTop: "8px" }}>
