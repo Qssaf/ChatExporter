@@ -1567,6 +1567,7 @@ a:hover { text-decoration: underline; }
     };
 
     let pendingFetch: Promise<any> | null = fetchBatch(channel.id, buildQuery(currentBoundary, maxCount - totalMessagesExported), abortSignal);
+    const reverseBatches: any[][] = [];
 
     while (totalMessagesExported < maxCount) {
         if (abortSignal.aborted || !pendingFetch) throw { isCanceled: true };
@@ -1615,11 +1616,16 @@ a:hover { text-decoration: underline; }
             }
 
             if (batchToAdd.length > 0) {
-                writeBuffer.push(...batchToAdd);
                 totalMessagesExported += batchToAdd.length;
 
-                if (writeBuffer.length >= FLUSH_THRESHOLD) {
-                    await flushDiskBuffer();
+                if (isReverse) {
+                    batchToAdd.reverse();
+                    reverseBatches.push(batchToAdd);
+                } else {
+                    writeBuffer.push(...batchToAdd);
+                    if (writeBuffer.length >= FLUSH_THRESHOLD) {
+                        await flushDiskBuffer();
+                    }
                 }
             }
 
@@ -1684,6 +1690,16 @@ a:hover { text-decoration: underline; }
                 continue;
             }
             throw err;
+        }
+    }
+
+    if (isReverse) {
+        reverseBatches.reverse();
+        for (const batch of reverseBatches) {
+            writeBuffer.push(...batch);
+            if (writeBuffer.length >= FLUSH_THRESHOLD) {
+                await flushDiskBuffer();
+            }
         }
     }
 
@@ -1957,7 +1973,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
                         </div>
                         <div style={{ fontSize: "12px", color: "var(--text-muted, #949ba4)", marginTop: "4px" }}>
                             {exportDirection === "down-to-up"
-                                ? "Down to Up: Starts from the most recent messages and exports backwards toward the limit."
+                                ? "Down to Up: Starts from the most recent messages and exports backwards toward the limit (formatted chronologically with latest messages last)."
                                 : "Up to Down: Starts from the beginning of the channel and exports forwards."}
                         </div>
                     </div>
