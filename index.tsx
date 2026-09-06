@@ -564,26 +564,43 @@ function formatMarkdown(text: string): string {
     if (!text) return "";
     let formatted = sanitizeHtml(text);
 
+    const tokens: string[] = [];
+    const saveToken = (html: string) => {
+        const id = `\x00TK${tokens.length}\x00`;
+        tokens.push(html);
+        return id;
+    };
+
     formatted = formatted.replace(/```(?:([a-zA-Z0-9_-]+)\n)?([\s\S]*?)```/g, (_, lang, code) => {
-        return `<pre style="background: rgba(0, 0, 0, 0.2); padding: 10px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px; margin: 6px 0; overflow-x: auto;"><code>${code}</code></pre>`;
+        return saveToken(`<pre style="background: rgba(0, 0, 0, 0.2); padding: 10px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px; margin: 6px 0; overflow-x: auto;"><code>${code}</code></pre>`);
     });
 
-    formatted = formatted.replace(/`([^`\n]+)`/g, '<code style="background: rgba(0, 0, 0, 0.2); padding: 2px 4px; border-radius: 3px; font-family: Consolas, monospace; font-size: 85%;">$1</code>');
+    formatted = formatted.replace(/`([^`\n]+)`/g, (_, code) => {
+        return saveToken(`<code style="background: rgba(0, 0, 0, 0.2); padding: 2px 4px; border-radius: 3px; font-family: Consolas, monospace; font-size: 85%;">${code}</code>`);
+    });
+
+    formatted = formatted.replace(/&lt;(a)?:([^:]+):([0-9]+)&gt;/g, (_, animated, name, id) => {
+        const ext = animated ? "gif" : "png";
+        return saveToken(`<img class="emoji" alt=":${name}:" title=":${name}:" src="https://cdn.discordapp.com/emojis/${id}.${ext}?size=48" onerror="this.onerror=null;this.src='https://cdn.discordapp.com/emojis/${id}.webp?size=48';" style="width: 22px; height: 22px; vertical-align: -4px; object-fit: contain;" />`);
+    });
+
+    formatted = formatted.replace(/&lt;@!?([0-9]+)&gt;/g, () => saveToken('<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">@User</span>'));
+    formatted = formatted.replace(/&lt;#([0-9]+)&gt;/g, () => saveToken('<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">#channel</span>'));
+    formatted = formatted.replace(/&lt;@&amp;([0-9]+)&gt;/g, () => saveToken('<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">@role</span>'));
+    formatted = formatted.replace(/(https?:\/\/[^\s<]+)/g, (url) => {
+        return saveToken(`<a href="${url}" target="_blank" rel="noreferrer" style="color: #00a8fc; text-decoration: none;">${url}</a>`);
+    });
+
+    formatted = formatted.replace(/\|\|([^|]+)\|\|/g, '<span style="background: #202225; color: transparent; border-radius: 3px; padding: 0 4px; cursor: pointer;" onclick="this.style.color=\'inherit\';this.style.background=\'rgba(255,255,255,0.1)\';">$1</span>');
     formatted = formatted.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     formatted = formatted.replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>");
     formatted = formatted.replace(/(^|[^_])_([^_]+)_/g, "$1<em>$2</em>");
     formatted = formatted.replace(/__([^_]+)__/g, "<u>$1</u>");
     formatted = formatted.replace(/~~([^~]+)~~/g, "<s>$1</s>");
 
-    formatted = formatted.replace(/&lt;(a)?:([a-zA-Z0-9_~]+):([0-9]+)&gt;/g, (_, animated, name, id) => {
-        const ext = animated ? "gif" : "png";
-        return `<img class="emoji" alt=":${name}:" title=":${name}:" src="https://cdn.discordapp.com/emojis/${id}.${ext}?size=48" style="width: 22px; height: 22px; vertical-align: -4px; object-fit: contain;" />`;
+    tokens.forEach((tokenHtml, i) => {
+        formatted = formatted.replace(`\x00TK${i}\x00`, tokenHtml);
     });
-
-    formatted = formatted.replace(/&lt;@!?([0-9]+)&gt;/g, '<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">@User</span>');
-    formatted = formatted.replace(/&lt;#([0-9]+)&gt;/g, '<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">#channel</span>');
-    formatted = formatted.replace(/&lt;@&amp;([0-9]+)&gt;/g, '<span style="background: rgba(88, 101, 242, 0.15); color: #c9cdfb; padding: 0 4px; border-radius: 3px; font-weight: 500;">@role</span>');
-    formatted = formatted.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noreferrer" style="color: #00a8fc; text-decoration: none;">$1</a>');
 
     return formatted;
 }
@@ -1006,7 +1023,7 @@ function renderHtmlMessageGroup(group: MessageGroup, isDark: boolean): string {
         const username = msg.author?.username || "unknown";
         const isBot = Boolean(msg.author?.bot);
         const content = formatMarkdown(msg.content);
-        const isReply = Boolean(msg.referenced_message);
+        const isReply = Boolean(msg.referenced_message || (msg as any).message_reference);
 
         const editedHtml = msg.edited_timestamp
             ? `<span class="chatlog__edited-timestamp" title="${new Date(msg.edited_timestamp).toLocaleString()}">(edited)</span>`
@@ -1028,13 +1045,17 @@ function renderHtmlMessageGroup(group: MessageGroup, isDark: boolean): string {
         }
 
         let replyHtml = "";
-        if (isReply) {
+        if (msg.referenced_message) {
             const ref = msg.referenced_message;
             const refAuthor = ref.author?.global_name || ref.author?.username || "Unknown";
             const refAvatar = ref.author?.avatar
                 ? `https://cdn.discordapp.com/avatars/${ref.author.id}/${ref.author.avatar}.png?size=32`
                 : "https://cdn.discordapp.com/embed/avatars/0.png";
-            const refContent = sanitizeHtml((ref.content || "").slice(0, 140)) || "Click to see attachment";
+            let refContent = sanitizeHtml((ref.content || "").slice(0, 140)) || "Click to see attachment";
+            refContent = refContent.replace(/&lt;(a)?:([^:]+):([0-9]+)&gt;/g, (_, animated, name, id) => {
+                const ext = animated ? "gif" : "png";
+                return `<img class="emoji" alt=":${name}:" title=":${name}:" src="https://cdn.discordapp.com/emojis/${id}.${ext}?size=32" onerror="this.onerror=null;this.src='https://cdn.discordapp.com/emojis/${id}.webp?size=32';" style="width: 16px; height: 16px; vertical-align: -2px; object-fit: contain;" />`;
+            });
 
             replyHtml = `
             <div class="chatlog__reply">
@@ -1042,6 +1063,13 @@ function renderHtmlMessageGroup(group: MessageGroup, isDark: boolean): string {
                 <div class="chatlog__reply-author">${sanitizeHtml(refAuthor)}</div>
                 <div class="chatlog__reply-content">
                     <span class="chatlog__reply-link" onclick="scrollToMessage(event, '${ref.id}')">${refContent}</span>
+                </div>
+            </div>`;
+        } else if ((msg as any).message_reference) {
+            replyHtml = `
+            <div class="chatlog__reply">
+                <div class="chatlog__reply-author" style="color: var(--text-muted, #949ba4); font-style: italic;">
+                    Replied to a message / status
                 </div>
             </div>`;
         }
@@ -1154,9 +1182,10 @@ function renderHtmlMessageGroup(group: MessageGroup, isDark: boolean): string {
             reactionsHtml = `
             <div class="chatlog__reactions">` +
                 msg.reactions.map((r: any) => {
-                    const emojiUrl = r.emoji?.id ? `https://cdn.discordapp.com/emojis/${r.emoji.id}.png?size=32` : null;
+                    const ext = r.emoji?.animated ? "gif" : "png";
+                    const emojiUrl = r.emoji?.id ? `https://cdn.discordapp.com/emojis/${r.emoji.id}.${ext}?size=32` : null;
                     const emojiElem = emojiUrl
-                        ? `<img class="chatlog__emoji chatlog__emoji--small" src="${emojiUrl}" alt="${sanitizeHtml(r.emoji.name)}" />`
+                        ? `<img class="chatlog__emoji chatlog__emoji--small" src="${emojiUrl}" alt="${sanitizeHtml(r.emoji.name)}" onerror="this.onerror=null;this.src='https://cdn.discordapp.com/emojis/${r.emoji.id}.webp?size=32';" />`
                         : `<span>${r.emoji?.name || "👍"}</span>`;
                     return `
                     <div class="chatlog__reaction">
