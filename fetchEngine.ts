@@ -200,6 +200,10 @@ export class ParallelFetcher {
     private readonly chains: Chain[] = [];
     private readonly ctrl = new AbortController();
     private readonly total: bigint;
+    private pLo = 0n;
+    private pHi = 0n;
+    /** Waiting for the first page before cutting the range. */
+    private probing = false;
     private readonly minSplit: number;
     private readonly maxAttempts: number;
     private readonly sleep: Sleep;
@@ -236,24 +240,43 @@ export class ParallelFetcher {
         this.total = to - from > 0n ? to - from : 0n;
         if (this.total <= 1n) return;
 
-        // Cut the range evenly, one chain per worker. Ids under the channel's own id can't
-        // exist, so the chain at that edge alone covers that part.
-        let pLo = from, pHi = to;
+        // Ids under the channel's own id can't exist: when cutting the range, that part
+        // stays with the chain at its edge.
+        this.pLo = from;
+        this.pHi = to;
         if (o.partitionFrom !== undefined) {
             const edge = (o.partitionFrom - 1n) * this.dir;
-            if (this.dir > 0 && edge > from && edge < to) pLo = edge;
-            if (this.dir < 0 && edge < to && edge > from) pHi = edge;
+            if (this.dir > 0 && edge > from && edge < to) this.pLo = edge;
+            if (this.dir < 0 && edge < to && edge > from) this.pHi = edge;
         }
-        const n = BigInt(Math.max(1, o.concurrency));
-        const span = pHi - pLo;
-        let prev = from;
+        // One chain until its first page is back: most channels and forum posts fit in one
+        // page, and cutting the range before knowing would cost a request per chain.
+        this.chains.push({ cursor: from, start: from, end: to, busy: false, done: false, buf: [] });
+        this.probing = true;
+        this.stats.chains = 1;
+    }
+
+    /** The first page came back full: cut the rest of the range evenly, one chain per worker. */
+    private partition() {
+        const c = this.chains[0];
+        if (!c || c.done) return;
+        const lo = c.cursor > this.pLo ? c.cursor : this.pLo;
+        const hi = c.end < this.pHi ? c.end : this.pHi;
+        const n = BigInt(Math.max(1, this.o.concurrency));
+        const span = hi - lo;
+        if (span <= n) return;
+        const { end } = c;
+        let prev = c.cursor;
+        const added: Chain[] = [];
         for (let i = 1n; i <= n; i++) {
-            const end = i === n ? to : pLo + span * i / n;
-            if (end <= prev + 1n) continue;
-            this.chains.push({ cursor: prev, start: prev, end, busy: false, done: false, buf: [] });
-            prev = end - 1n;
+            const cut = i === n ? end : lo + span * i / n;
+            if (cut <= prev + 1n) continue;
+            if (prev === c.cursor) c.end = cut;
+            else added.push({ cursor: prev, start: prev, end: cut, busy: false, done: false, buf: [] });
+            prev = cut - 1n;
         }
-        this.stats.chains = this.chains.length;
+        this.chains.splice(1, 0, ...added);
+        this.stats.chains += added.length;
     }
 
     /** Fetch everything; resolves with the number of accepted messages. */
@@ -296,6 +319,10 @@ export class ParallelFetcher {
 
     /** The earliest work there is: an idle chain, or the far half of a busy one. */
     private pick(): Chain | null {
+        if (this.probing) {
+            const first = this.chains[0];
+            return first && !first.busy && !first.done ? first : null;
+        }
         const full = this.buffered >= (this.o.maxBuffered ?? 20_000);
         if (!full) {
             const idle = this.chains.find(c => !c.done && !c.busy);
@@ -435,6 +462,10 @@ export class ParallelFetcher {
         }
 
         this.merge(k0, msgs, full);
+        if (this.probing) {
+            this.probing = false;
+            if (full) this.partition();
+        }
         this.queueEmit();
     }
 

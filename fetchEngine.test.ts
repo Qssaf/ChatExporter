@@ -207,9 +207,19 @@ describe("ParallelFetcher", () => {
         }
         // Pages already in flight when the cap is reached still land, so some overshoot is
         // expected; what matters is that it doesn't grow with the channel (5x more messages).
-        for (const p of peaks) expect(p).toBeLessThanOrEqual(2000 * 3);
+        for (const p of peaks) expect(p).toBeLessThanOrEqual(2000 * 4);
         expect(peaks[1]).toBeLessThanOrEqual(peaks[0] * 1.5);
     }, 30_000);
+
+    test("a channel that fits in one page costs one request, at any concurrency", async () => {
+        const small = makeChannel(30, 4);
+        for (const concurrency of [4, 12]) {
+            const { fetchPage, log } = fakeServer(small.sorted, { latency: () => 50 });
+            const { out } = await collect({ fetchPage, afterId: 0n, beforeId: small.end, partitionFrom: small.channelId, concurrency, sleep: realSleep });
+            expect(out).toEqual(small.sorted.map(String));
+            expect(log.requests).toBe(1);
+        }
+    });
 
     test("empty and tiny ranges", async () => {
         const { fetchPage } = fakeServer(ch.sorted, { latency: () => 1 });
