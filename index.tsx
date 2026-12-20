@@ -9,14 +9,24 @@ import "./styles.css";
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { Flex } from "@components/Flex";
 import { FormSwitch } from "@components/FormSwitch";
-import { HeadingSecondary } from "@components/Heading";
+import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
 import definePlugin from "@utils/types";
 import { Channel, Message, RenderModalProps } from "@vencord/discord-types";
-import { AuthenticationStore, ChannelStore, Constants, createRoot, Menu, Modal, openModal, RestAPI, Toasts, useEffect, useState } from "@webpack/common";
+import { AuthenticationStore, ChannelStore, Constants, createRoot, Menu, Modal, openModal, RestAPI, showToast as vcShowToast, useEffect, useState } from "@webpack/common";
 import { strToU8, zipSync } from "fflate";
 
+import { CanceledError, EngineStats, Pacer, ParallelFetcher, RateLimitError, RawMessage, snowflakeFromMs, TransientError } from "./fetchEngine";
+
 const DISCORD_EPOCH = 1420070400000n;
+
+const Toasts = {
+    Type: {
+        MESSAGE: "message",
+        SUCCESS: "success",
+        FAILURE: "critical"
+    }
+};
 
 function dateToSnowflake(date: Date): string {
     const timestamp = BigInt(date.getTime());
@@ -24,13 +34,16 @@ function dateToSnowflake(date: Date): string {
     return ((timestamp - DISCORD_EPOCH) << 22n).toString();
 }
 
-function showToast(message: string, type = Toasts.Type.MESSAGE) {
-    Toasts.show({
-        id: Toasts.genId(),
-        message,
-        type,
-        options: { position: Toasts.Position.BOTTOM }
-    });
+function showToast(message: string, type: any = Toasts.Type.MESSAGE) {
+    try {
+        vcShowToast({
+            text: message,
+            variant: type
+        });
+    } catch (e) {
+        // The toast API moved under us; the message still has to reach the person somewhere.
+        console.error("[ChatExporter] Toast failed, message was:", message, e);
+    }
 }
 
 function sanitizeHtml(str: string): string {
@@ -135,6 +148,9 @@ async function createStreamWriter(suggestedFilename: string, format: ExportForma
             if (e?.name === "AbortError") {
                 throw { isCanceled: true };
             }
+            // The export can still go through a download, but say why the save dialog didn't.
+            console.error("[ChatExporter] Save dialog failed, downloading instead:", e);
+            showToast(`Save dialog failed (${e?.message ?? e}); the export will download instead.`, Toasts.Type.MESSAGE);
         }
     }
 
@@ -452,112 +468,131 @@ async function fetchForumThreads(channel: Channel, includeArchived: boolean, sig
     return threads;
 }
 
+/**
+ * How hard to pull. Measured live on one channel (Dec 2026): pages take ~1 s each, Discord's
+ * shared per-channel limit allows about 6 pages/s sustained, and pushing harder gets a burst
+ * of 429s and then a Cloudflare 429 (an HTML page), the step before an IP ban. Hyper-Speed
+ * aims just under that limit and backs off on every 429; the paced mode stays near what
+ * scrolling quickly through a channel looks like.
+ */
+const HYPER = { concurrency: 12, startRate: 6, maxRate: 10, minRate: 1 };
+const PACED = { concurrency: 3, startRate: 2, maxRate: 2, minRate: 0.5 };
+/** A whole forum export shares one pacer, so its threads together keep to these. */
+const HYPER_FORUM = { startRate: 8, maxRate: 15, minRate: 1 };
+const PACED_FORUM = { startRate: 3, maxRate: 3, minRate: 0.5 };
+
+function speedFor(options: ExportOptions) {
+    return options.respectRateLimits === false ? HYPER : PACED;
+}
+
+export function forumPacer(options: ExportOptions) {
+    return new Pacer(options.respectRateLimits === false ? HYPER_FORUM : PACED_FORUM);
+}
+
+/** One page of history for the parallel fetcher, with Discord's answers mapped to its errors. */
+async function fetchMessagePage(channelId: string, cursor: { after?: string; before?: string; }, signal: AbortSignal): Promise<RawMessage[]> {
+    const token = (AuthenticationStore as any)?.getToken?.();
+    if (!token) {
+        try {
+            const res = await RestAPI.get({ url: Constants.Endpoints.MESSAGES(channelId), query: { limit: 100, ...cursor }, retries: 0 });
+            return res.body;
+        } catch (e: any) {
+            if (e?.status === 429) throw new RateLimitError(Number(e.body?.retry_after ?? 1) * 1000, Boolean(e.body?.global));
+            if (!e?.status || e.status >= 500) throw new TransientError(`HTTP ${e?.status ?? "network error"}`);
+            throw new Error(`HTTP ${e.status}: ${e.body?.message ?? "request failed"}`);
+        }
+    }
+
+    const query = new URLSearchParams({ limit: "100", ...cursor } as Record<string, string>);
+    let response: Response;
+    try {
+        response = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages?${query}`, {
+            headers: { Authorization: token },
+            cache: "no-store",
+            priority: "high",
+            signal
+        } as any);
+    } catch (e: any) {
+        if (e?.name === "AbortError" || signal.aborted) throw new CanceledError();
+        throw new TransientError(`Network error: ${e?.message ?? e}`);
+    }
+
+    if (response.status === 429) {
+        if (!(response.headers.get("content-type") ?? "").includes("json")) {
+            throw new Error("Cloudflare is rate limiting this connection, so the export stopped before that turns into an IP ban. Wait a few minutes, then export again with Hyper-Speed off.");
+        }
+        const body = await response.json();
+        throw new RateLimitError(Number(body.retry_after ?? 1) * 1000, Boolean(body.global));
+    }
+    if (response.status >= 500) throw new TransientError(`HTTP ${response.status}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    return response.json();
+}
+
+interface ParallelFetchResult {
+    count: number;
+    stats: EngineStats;
+}
+
+/**
+ * Fetch a channel's history in parallel. Batches reach `onBatch` in chronological order,
+ * except for "newest N" exports (reverse order with a limit), which come newest first.
+ */
+async function fetchChannelParallel(
+    channelId: string,
+    options: ExportOptions,
+    abortSignal: AbortSignal,
+    onBatch: (batch: any[]) => void | Promise<void>,
+    onTick?: (stats: EngineStats) => void,
+    pacer?: Pacer,
+    concurrency?: number
+): Promise<ParallelFetchResult> {
+    const speed = speedFor(options);
+    const maxMessages = options.maxMessages && options.maxMessages > 0 ? options.maxMessages : undefined;
+    const fetcher = new ParallelFetcher({
+        afterId: options.afterDate ? BigInt(dateToSnowflake(new Date(options.afterDate))) : 0n,
+        beforeId: options.beforeDate ? BigInt(dateToSnowflake(new Date(options.beforeDate))) : snowflakeFromMs(Date.now() + 1000),
+        partitionFrom: BigInt(channelId),
+        direction: options.reverseOrder && maxMessages ? "desc" : "asc",
+        concurrency: concurrency ?? speed.concurrency,
+        startRate: speed.startRate,
+        maxRate: speed.maxRate,
+        minRate: speed.minRate,
+        pacer,
+        maxMessages,
+        filter: options.includeBotMessages ? undefined : (m: RawMessage) => !m.author?.bot,
+        fetchPage: (cursor, signal) => fetchMessagePage(channelId, cursor, signal),
+        onMessages: async batch => {
+            await onBatch(batch);
+            onTick?.(fetcher.stats);
+        },
+        signal: abortSignal
+    });
+    try {
+        const count = await fetcher.run();
+        return { count, stats: fetcher.stats };
+    } catch (e) {
+        if (e instanceof CanceledError || abortSignal.aborted) throw { isCanceled: true };
+        throw e;
+    }
+}
+
+/** A whole thread's messages, oldest first (forum exports). */
 async function fetchMessagesFast(
     channelId: string,
     options: ExportOptions,
     abortSignal: AbortSignal,
-    onBatch?: (newBatch: any[]) => void
+    onBatch?: (newBatch: any[]) => void,
+    pacer?: Pacer
 ): Promise<Message[]> {
-    const allMessages: any[] = [];
-    const beforeSnowflake = options.beforeDate ? dateToSnowflake(new Date(options.beforeDate)) : undefined;
-    const afterSnowflake = options.afterDate ? dateToSnowflake(new Date(options.afterDate)) : undefined;
-    const maxCount = options.maxMessages && options.maxMessages > 0 ? options.maxMessages : Infinity;
-    const isReverse = Boolean(options.reverseOrder);
-    const respectRateLimits = options.respectRateLimits !== false;
-
-    if (abortSignal.aborted) throw { isCanceled: true };
-
-    let currentBoundary = !isReverse ? (afterSnowflake ?? "0") : beforeSnowflake;
-
-    const buildQuery = (boundary: string | undefined, countNeeded: number) => {
-        const query: Record<string, any> = { limit: Math.min(100, countNeeded) };
-        if (!isReverse) {
-            query.after = boundary;
-        } else if (boundary) {
-            query.before = boundary;
-        }
-        return query;
-    };
-
-    let pendingFetch: Promise<any> | null = fetchBatch(channelId, buildQuery(currentBoundary, maxCount - allMessages.length), abortSignal);
-
-    while (allMessages.length < maxCount) {
-        if (abortSignal.aborted || !pendingFetch) throw { isCanceled: true };
-
-        try {
-            const res = await pendingFetch;
-            if (abortSignal.aborted) throw { isCanceled: true };
-
-            let messages: any[] = res?.body ?? [];
-            if (!messages || messages.length === 0) break;
-
-            if (!isReverse) {
-                messages.sort((a, b) => (BigInt(a.id) > BigInt(b.id) ? 1 : -1));
-            } else {
-                messages.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1));
-            }
-
-            const nextBoundary = messages[messages.length - 1].id;
-            const countAfterThis = allMessages.length + messages.length;
-            const hasMore = messages.length === 100 && countAfterThis < maxCount;
-
-            if (hasMore && !abortSignal.aborted) {
-                pendingFetch = fetchBatch(channelId, buildQuery(nextBoundary, maxCount - countAfterThis), abortSignal);
-            } else {
-                pendingFetch = null;
-            }
-
-            const batchToAdd: any[] = [];
-            let reachedBoundary = false;
-            for (const msg of messages) {
-                if (!isReverse && beforeSnowflake && BigInt(msg.id) >= BigInt(beforeSnowflake)) {
-                    reachedBoundary = true;
-                    break;
-                }
-                if (isReverse && afterSnowflake && BigInt(msg.id) <= BigInt(afterSnowflake)) {
-                    reachedBoundary = true;
-                    break;
-                }
-
-                if (!options.includeBotMessages && msg.author?.bot) continue;
-                batchToAdd.push(msg);
-                if (allMessages.length + batchToAdd.length >= maxCount) break;
-            }
-
-            if (batchToAdd.length > 0) {
-                allMessages.push(...batchToAdd);
-                onBatch?.(batchToAdd);
-            }
-
-            if (reachedBoundary || allMessages.length >= maxCount || messages.length < 100) break;
-            if (!pendingFetch) {
-                pendingFetch = fetchBatch(channelId, buildQuery(nextBoundary, maxCount - allMessages.length), abortSignal);
-            }
-
-            currentBoundary = nextBoundary;
-
-            if (respectRateLimits) {
-                const remaining = Number(res?.headers?.["x-ratelimit-remaining"] ?? 5);
-                const resetAfter = Number(res?.headers?.["x-ratelimit-reset-after"] ?? 0);
-                if (remaining === 0 && resetAfter > 0) {
-                    await new Promise(r => setTimeout(r, resetAfter * 1000 + 20));
-                }
-            }
-        } catch (err: any) {
-            if (abortSignal.aborted || err?.isCanceled || err?.name === "AbortError") {
-                throw { isCanceled: true };
-            }
-            if (err?.status === 429) {
-                const retryAfter = (err?.body?.retry_after ?? 1.2) * 1000;
-                await new Promise(r => setTimeout(r, retryAfter + 50));
-                pendingFetch = fetchBatch(channelId, buildQuery(currentBoundary, maxCount - allMessages.length), abortSignal);
-                continue;
-            }
-            throw err;
-        }
-    }
-
-    return isReverse ? allMessages.reverse() : allMessages;
+    const all: any[] = [];
+    // Most forum posts are a page or two; a few workers per thread is plenty.
+    await fetchChannelParallel(channelId, options, abortSignal, batch => {
+        all.push(...batch);
+        onBatch?.(batch);
+    }, undefined, pacer, 4);
+    if (options.reverseOrder && options.maxMessages) all.reverse();
+    return all;
 }
 
 function formatMarkdown(text: string): string {
@@ -1296,6 +1331,7 @@ async function exportChannelStreaming(
         }
 
         const CONCURRENCY = options.respectRateLimits === false ? 6 : 4;
+        const pacer = forumPacer(options);
         let totalMessagesExported = 0;
         let completedThreadsCount = 0;
         const startTime = Date.now();
@@ -1354,7 +1390,8 @@ async function exportChannelStreaming(
                         (batch) => {
                             totalMessagesExported += batch.length;
                             updateProgress(threadName);
-                        }
+                        },
+                        pacer
                     );
 
                     completedThreadsCount++;
@@ -1516,7 +1553,8 @@ a:hover { text-decoration: underline; }
                     (batch) => {
                         totalMessagesExported += batch.length;
                         updateProgress(threadName);
-                    }
+                    },
+                    pacer
                 );
 
                 completedThreadsCount++;
@@ -1556,179 +1594,52 @@ a:hover { text-decoration: underline; }
         await writer.write(`====================================================\nChannel: ${channelName} (${channel.id})\nExport Date: ${new Date().toLocaleString()}\n====================================================\n\n`);
     }
 
-    const beforeSnowflake = options.beforeDate ? dateToSnowflake(new Date(options.beforeDate)) : undefined;
-    const afterSnowflake = options.afterDate ? dateToSnowflake(new Date(options.afterDate)) : undefined;
-    const maxCount = options.maxMessages && options.maxMessages > 0 ? options.maxMessages : Infinity;
-    const isReverse = Boolean(options.reverseOrder);
-    const respectRateLimits = options.respectRateLimits !== false;
-
     if (abortSignal.aborted) throw { isCanceled: true };
 
-    let omegaTimestamp: number | null = null;
-    try {
-        const omegaQuery: Record<string, any> = { limit: 1 };
-        if (!isReverse) {
-            if (beforeSnowflake) omegaQuery.before = beforeSnowflake;
-        } else {
-            omegaQuery.after = afterSnowflake ?? "0";
-        }
-        const omegaRes = await fetchBatch(channel.id, omegaQuery, abortSignal);
-        if (omegaRes?.body?.[0]?.timestamp) {
-            omegaTimestamp = new Date(omegaRes.body[0].timestamp).getTime();
-        }
-    } catch (e: any) {
-        if (abortSignal.aborted || e?.name === "AbortError") throw { isCanceled: true };
-    }
-
-    let alphaTimestamp: number | null = null;
-    let currentBoundary = !isReverse ? (afterSnowflake ?? "0") : beforeSnowflake;
+    const maxCount = options.maxMessages && options.maxMessages > 0 ? options.maxMessages : Infinity;
+    // "Newest N" comes newest first; it is written oldest first once it's all in.
+    const newestFirst = Boolean(options.reverseOrder) && maxCount !== Infinity;
+    const newestBatches: any[][] = [];
     const startTime = Date.now();
     let lastProgressUpdate = 0;
 
-    const buildQuery = (boundary: string | undefined, countNeeded: number) => {
-        const query: Record<string, any> = { limit: Math.min(100, countNeeded) };
-        if (!isReverse) {
-            query.after = boundary;
-        } else if (boundary) {
-            query.before = boundary;
-        }
-        return query;
+    const report = (fraction: number, force = false) => {
+        const now = Date.now();
+        if (!force && now - lastProgressUpdate < 100) return;
+        lastProgressUpdate = now;
+        const elapsedSec = Math.max(0.1, (now - startTime) / 1000);
+        let etaText = "Estimating...";
+        if (fraction > 0.02 && fraction < 1) etaText = `~${formatDuration(elapsedSec / fraction - elapsedSec)}`;
+        else if (fraction >= 1) etaText = "Finishing...";
+        onProgress({
+            count: totalMessagesExported,
+            rate: Math.round(totalMessagesExported / elapsedSec),
+            percentage: Math.round(fraction * 100),
+            etaText
+        });
     };
 
-    let pendingFetch: Promise<any> | null = fetchBatch(channel.id, buildQuery(currentBoundary, maxCount - totalMessagesExported), abortSignal);
-    const reverseBatches: any[][] = [];
-
-    while (totalMessagesExported < maxCount) {
-        if (abortSignal.aborted || !pendingFetch) throw { isCanceled: true };
-
-        try {
-            const res = await pendingFetch;
-            if (abortSignal.aborted) throw { isCanceled: true };
-
-            let messages: any[] = res?.body ?? [];
-            if (!messages || messages.length === 0) break;
-
-            if (!isReverse) {
-                messages.sort((a, b) => (BigInt(a.id) > BigInt(b.id) ? 1 : -1));
-            } else {
-                messages.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? 1 : -1));
+    await fetchChannelParallel(
+        channel.id,
+        options,
+        abortSignal,
+        async batch => {
+            totalMessagesExported += batch.length;
+            if (newestFirst) {
+                newestBatches.push(batch);
+                return;
             }
-
-            if (alphaTimestamp === null && messages.length > 0) {
-                alphaTimestamp = new Date(messages[0].timestamp).getTime();
-            }
-
-            const nextBoundary = messages[messages.length - 1].id;
-            const countAfterThis = totalMessagesExported + messages.length;
-            const hasMore = messages.length === 100 && countAfterThis < maxCount;
-
-            if (hasMore && !abortSignal.aborted) {
-                pendingFetch = fetchBatch(channel.id, buildQuery(nextBoundary, maxCount - countAfterThis), abortSignal);
-            } else {
-                pendingFetch = null;
-            }
-
-            const batchToAdd: any[] = [];
-            let reachedBoundary = false;
-            for (const msg of messages) {
-                if (!isReverse && beforeSnowflake && BigInt(msg.id) >= BigInt(beforeSnowflake)) {
-                    reachedBoundary = true;
-                    break;
-                }
-                if (isReverse && afterSnowflake && BigInt(msg.id) <= BigInt(afterSnowflake)) {
-                    reachedBoundary = true;
-                    break;
-                }
-                if (!options.includeBotMessages && msg.author?.bot) continue;
-                batchToAdd.push(msg);
-                if (totalMessagesExported + batchToAdd.length >= maxCount) break;
-            }
-
-            if (batchToAdd.length > 0) {
-                totalMessagesExported += batchToAdd.length;
-
-                if (isReverse) {
-                    batchToAdd.reverse();
-                    reverseBatches.push(batchToAdd);
-                } else {
-                    writeBuffer.push(...batchToAdd);
-                    if (writeBuffer.length >= FLUSH_THRESHOLD) {
-                        await flushDiskBuffer();
-                    }
-                }
-            }
-
-            const now = Date.now();
-            if (now - lastProgressUpdate > 100 || totalMessagesExported >= maxCount) {
-                const elapsedSec = Math.max(0.1, (now - startTime) / 1000);
-                const rate = Math.round(totalMessagesExported / elapsedSec);
-
-                let fraction = 0;
-                if (maxCount !== Infinity && maxCount > 0) {
-                    fraction = Math.min(1, totalMessagesExported / maxCount);
-                } else if (alphaTimestamp !== null && omegaTimestamp !== null) {
-                    const currentMsgTimestamp = new Date(messages[messages.length - 1].timestamp).getTime();
-                    const totalSpan = Math.abs(omegaTimestamp - alphaTimestamp);
-                    const currentSpan = Math.abs(currentMsgTimestamp - alphaTimestamp);
-                    if (totalSpan > 0) {
-                        fraction = Math.min(1, Math.max(0, currentSpan / totalSpan));
-                    }
-                }
-
-                const percent = Math.round(fraction * 100);
-                let etaText = "Estimating...";
-                if (fraction > 0.02 && fraction < 1) {
-                    const totalEstimatedSec = elapsedSec / fraction;
-                    const remainingSec = Math.max(0, totalEstimatedSec - elapsedSec);
-                    etaText = `~${formatDuration(remainingSec)}`;
-                } else if (fraction >= 1) {
-                    etaText = "Finishing...";
-                }
-
-                onProgress({
-                    count: totalMessagesExported,
-                    rate,
-                    percentage: percent,
-                    etaText
-                });
-                lastProgressUpdate = now;
-            }
-
-            if (reachedBoundary || totalMessagesExported >= maxCount || messages.length < 100) break;
-            if (!pendingFetch) {
-                pendingFetch = fetchBatch(channel.id, buildQuery(nextBoundary, maxCount - totalMessagesExported), abortSignal);
-            }
-
-            currentBoundary = nextBoundary;
-
-            if (respectRateLimits) {
-                const remaining = Number(res?.headers?.["x-ratelimit-remaining"] ?? 5);
-                const resetAfter = Number(res?.headers?.["x-ratelimit-reset-after"] ?? 0);
-                if (remaining === 0 && resetAfter > 0) {
-                    await new Promise(r => setTimeout(r, resetAfter * 1000 + 20));
-                }
-            }
-        } catch (err: any) {
-            if (abortSignal.aborted || err?.isCanceled || err?.name === "AbortError") {
-                throw { isCanceled: true };
-            }
-            if (err?.status === 429) {
-                const retryAfter = (err?.body?.retry_after ?? 1.2) * 1000;
-                await new Promise(r => setTimeout(r, retryAfter + 50));
-                pendingFetch = fetchBatch(channel.id, buildQuery(currentBoundary, maxCount - totalMessagesExported), abortSignal);
-                continue;
-            }
-            throw err;
-        }
-    }
-
-    if (isReverse) {
-        reverseBatches.reverse();
-        for (const batch of reverseBatches) {
             writeBuffer.push(...batch);
-            if (writeBuffer.length >= FLUSH_THRESHOLD) {
-                await flushDiskBuffer();
-            }
+            if (writeBuffer.length >= FLUSH_THRESHOLD) await flushDiskBuffer();
+        },
+        stats => report(maxCount !== Infinity ? Math.min(1, totalMessagesExported / maxCount) : stats.fraction)
+    );
+    report(1, true);
+
+    if (newestFirst) {
+        for (let i = newestBatches.length - 1; i >= 0; i--) {
+            writeBuffer.push(...newestBatches[i].reverse());
+            if (writeBuffer.length >= FLUSH_THRESHOLD) await flushDiskBuffer();
         }
     }
 
@@ -1755,7 +1666,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
     const [exportDirection, setExportDirection] = useState<"down-to-up" | "up-to-down">("down-to-up");
     const [includeBots, setIncludeBots] = useState<boolean>(true);
     const [includeArchived, setIncludeArchived] = useState<boolean>(true);
-    const [hyperSpeed, setHyperSpeed] = useState<boolean>(true);
+    const [hyperSpeed, setHyperSpeed] = useState<boolean>(false);
 
     const [isExporting, setIsExporting] = useState<boolean>(false);
     const [progress, setProgress] = useState<ExportProgress>({
@@ -1874,7 +1785,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
         >
             {isExporting ? (
                 <div className="vc-ce-progress-box">
-                    <HeadingSecondary>Exporting {isForum ? "Forum Posts..." : "Messages..."}</HeadingSecondary>
+                    <Heading tag="h3">Exporting {isForum ? "Forum Posts..." : "Messages..."}</Heading>
                     <div className="vc-ce-progress-count">
                         {progress.count.toLocaleString()} messages {progress.rate > 0 ? `(${progress.rate} msgs/sec)` : ""}
                     </div>
@@ -2026,7 +1937,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
                         )}
                         <FormSwitch
                             title="Hyper-Speed Mode"
-                            description="Ignore advisory rate limits (pause only on HTTP 429)."
+                            description="Up to 12 requests at once, aimed just under Discord's limit (~600 msg/s on one channel, more across a forum's posts). Paging history this fast is what Discord's anti-spam looks for, so it can flag the account. Off: ~200 msg/s."
                             value={hyperSpeed}
                             onChange={setHyperSpeed}
                             hideBorder
@@ -2080,6 +1991,11 @@ export default definePlugin({
         "user-context": contextMenuPatch,
         "gdm-context": contextMenuPatch,
     },
+
+    /** For scripts and benchmarks: the same export the dialog runs, into any writer. */
+    exportToWriter: exportChannelStreaming,
+    /** For scripts and benchmarks: the parallel history fetch on its own. */
+    fetchChannel: fetchChannelParallel,
 
     start() {
         if (!dockContainer && typeof document !== "undefined") {

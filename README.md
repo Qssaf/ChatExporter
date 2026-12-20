@@ -8,7 +8,8 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
 
 ## Features
 
-* **Ultra-Fast Throughput:** Uses Discord API v10 with native HTTP/2 streaming, interleaved asynchronous pipelining, and 64-bit Discord Snowflake date indexing for maximum download speeds.
+* **Parallel History Fetching:** Discord pages history 100 messages at a time and each page's cursor comes from the one before, so a single cursor is capped at one page per round trip (~1 s on a big channel). ChatExporter cuts the channel's snowflake range into chains with their own cursors and keeps several requests in flight, while still writing messages in exact order. A page that runs past its chain's end continues the next chain instead of being thrown away, and memory stays bounded however big the channel is (see `fetchEngine.ts`).
+* **Adaptive Pacing:** Requests are spaced to a rate that drops on every 429 and creeps back up while answers keep coming, so exports settle just under Discord's limit instead of bouncing off it. A Cloudflare 429 (an HTML page instead of JSON, the step before an IP ban) stops the export with an explanation.
 * **Forum and Media Channel Exports:** Full support for Discord Forum channels and Media galleries. Exports active and archived posts with an interactive catalog index.
 * **Disk-Buffered Streaming:** Batches writes in 20,000-message blocks directly to disk via native File System Access streams, keeping RAM usage capped at ~15MB regardless of channel size.
 * **Multiple Export Formats:**
@@ -23,7 +24,7 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
 * **Discord-Style Message Grouping:** Consecutive messages sent by the same user within 7 minutes are grouped together with a single avatar/header.
 * **Rich Message Elements:** Renders markdown, replied-to message previews, reactions with count badges, custom emojis, stickers, and playable media.
 * **Advanced Filtering:** Filter by date range (**After** / **Before**) and set custom message limits.
-* **Hyper-Speed Mode:** Aggressive mode that bypasses sliding advisory rate-limit pauses, operating at maximum connection bandwidth and pausing only on HTTP 429 responses.
+* **Hyper-Speed Mode (opt-in):** Up to 12 requests in flight, aimed just under Discord's limit. See [Speed](#speed) for measured numbers and the account risk.
 * **Client-Native:** Runs directly in your client without needing third-party token scrapers or external binaries.
 
 ---
@@ -43,7 +44,7 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
    ```bash
    mkdir -p src/userplugins/chatExporter
    ```
-   Copy `index.tsx` and `styles.css` into `src/userplugins/chatExporter/`.
+   Copy `index.tsx`, `fetchEngine.ts` and `styles.css` into `src/userplugins/chatExporter/`.
 
    *(Or clone this repository directly into `src/userplugins`)*:
    ```bash
@@ -60,6 +61,7 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
    # For Linux
    cp -fv dist/* ~/.config/vesktop/sessionData/vencordFiles/
    ```
+   Vesktop loads the `vencordDesktop*.js` files from that folder.
 
 5. **Restart Vesktop** (`Ctrl+R` or relaunch the app).
 
@@ -109,7 +111,29 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
 | **Before (To Date)** | Only export messages sent *before* this timestamp. |
 | **Message Limit** | Maximum number of messages to fetch (leave blank for all messages). |
 | **Include Bot Messages** | Toggle whether bot messages are included in the export. |
-| **Hyper-Speed Mode** | Disregards sliding advisory limits and pauses only when Discord returns a 429. |
+| **Hyper-Speed Mode** | Off by default. Up to 12 requests in flight at an adaptive rate (start 6/s, at most 10/s); off is 3 in flight at 2/s. |
+
+---
+
+## Speed
+
+Measured live in Vesktop on Dec 20, 2026, on a 3.5-million-message server channel, exporting to HTML (rendering included):
+
+| | Messages | Time | Average | Requests | 429s |
+|---|---|---|---|---|---|
+| Sequential (previous version) | 4,493 | 40.6 s | 111 msg/s | 45 | 0 |
+| Parallel, Hyper-Speed, 1 day | 4,493 (identical IDs) | 11.5 s | 391 msg/s | 53 | 0 |
+| Parallel, Hyper-Speed, 10 days | 51,156 | 107.0 s | **478 msg/s** | 549 (ideal 512) | 10 (shared) |
+
+The ceiling is Discord's, not the client's: one channel's message history allows about 6 pages (600 messages) per second sustained. A probe that pushed 12 requests at a time past that got a stream of `shared` 429s and then a Cloudflare 429, so the pacer aims under it instead. A forum export reads many posts, each its own channel with its own limit, so it can go faster in total; the whole forum shares one pacer (at most 15 requests per second with Hyper-Speed).
+
+Paging through history this fast is what Discord's anti-spam watches for, so Hyper-Speed can get an account flagged. It is off by default.
+
+Run the engine's tests (a simulated channel with Discord's paging and 429 behaviour) with:
+
+```bash
+bun test fetchEngine.test.ts
+```
 
 ---
 
