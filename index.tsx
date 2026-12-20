@@ -470,7 +470,7 @@ async function fetchForumThreads(channel: Channel, includeArchived: boolean, sig
 
 /**
  * How hard to pull. Measured live on one channel (Dec 2026): pages take ~1 s each, Discord's
- * shared per-channel limit allows about 6 pages/s sustained, and pushing harder gets a burst
+ * shared per-channel limit allows about 5-6 pages/s sustained, and pushing harder gets a burst
  * of 429s and then a Cloudflare 429 (an HTML page), the step before an IP ban. Hyper-Speed
  * aims just under that limit and backs off on every 429; the paced mode stays near what
  * scrolling quickly through a channel looks like.
@@ -1937,7 +1937,7 @@ function ExportConfigModal({ channel, modalProps }: { channel: Channel; modalPro
                         )}
                         <FormSwitch
                             title="Hyper-Speed Mode"
-                            description="Up to 12 requests at once, aimed just under Discord's limit (~600 msg/s on one channel, more across a forum's posts). Paging history this fast is what Discord's anti-spam looks for, so it can flag the account. Off: ~200 msg/s."
+                            description="Up to 12 requests at once, at a rate that settles just under Discord's limit (measured: ~480 msg/s on one big channel). Paging history this fast is what Discord's anti-spam looks for, so it can flag the account. Off: at most 2 requests a second (up to 200 msg/s)."
                             value={hyperSpeed}
                             onChange={setHyperSpeed}
                             hideBorder

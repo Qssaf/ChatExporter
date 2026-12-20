@@ -111,7 +111,7 @@ Export complete message histories from **Direct Messages (DMs)**, **Group DMs**,
 | **Before (To Date)** | Only export messages sent *before* this timestamp. |
 | **Message Limit** | Maximum number of messages to fetch (leave blank for all messages). |
 | **Include Bot Messages** | Toggle whether bot messages are included in the export. |
-| **Hyper-Speed Mode** | Off by default. Up to 12 requests in flight at an adaptive rate (start 6/s, at most 10/s); off is 3 in flight at 2/s. |
+| **Hyper-Speed Mode** | Off by default. Up to 12 requests in flight at an adaptive rate (starts at 6/s, at most 10/s); off is 3 in flight at 2/s. |
 
 ---
 
@@ -125,7 +125,9 @@ Measured live in Vesktop on Dec 20, 2026, on a 3.5-million-message server channe
 | Parallel, Hyper-Speed, 1 day | 4,493 (identical IDs) | 11.5 s | 391 msg/s | 53 | 0 |
 | Parallel, Hyper-Speed, 10 days | 51,156 | 107.0 s | **478 msg/s** | 549 (ideal 512) | 10 (shared) |
 
-The ceiling is Discord's, not the client's: one channel's message history allows about 6 pages (600 messages) per second sustained. A probe that pushed 12 requests at a time past that got a stream of `shared` 429s and then a Cloudflare 429, so the pacer aims under it instead. A forum export reads many posts, each its own channel with its own limit, so it can go faster in total; the whole forum shares one pacer (at most 15 requests per second with Hyper-Speed).
+The ceiling is Discord's, not the client's: one channel's message history allowed about 5 pages (500 messages) per second sustained in these runs. A probe that pushed 12 requests at a time past that got a stream of `shared` 429s and then a Cloudflare 429, so the pacer aims under the limit instead. The 1,000 msg/s this version was meant to reach is not possible on one channel without running into that.
+
+A forum export reads many posts, each its own channel with its own limit. A post that fits in one page costs one request (measured: 15 posts, 15 requests). The whole forum shares one pacer, capped at 15 requests per second with Hyper-Speed and 3 without; forum speed with Hyper-Speed hasn't been measured.
 
 Paging through history this fast is what Discord's anti-spam watches for, so Hyper-Speed can get an account flagged. It is off by default.
 
